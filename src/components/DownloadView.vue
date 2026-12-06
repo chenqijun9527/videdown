@@ -65,8 +65,8 @@
                 </button>
               </div>
             </div>
-            <!-- 解析模式选择 -->
-            <div class="flex items-center gap-1.5">
+            <!-- 解析模式选择（暂隐藏，保留代码；改为 true 即可恢复） -->
+            <div v-if="SHOW_PARSE_MODE" class="flex items-center gap-1.5">
               <span class="text-[11px] text-on-surface-variant">解析模式：</span>
               <button
                 v-for="m in parseModes"
@@ -700,6 +700,8 @@ function openCookieHelp() {
   window.electronAPI?.shell?.openExternal?.('https://github.com/cshuangyy/videdown/wiki/YouTube-Cookie-Setup')
 }
 const isParsing = ref(false)
+// 解析模式入口开关：默认关闭（隐藏 UI），解析仍固定使用 auto 自动识别
+const SHOW_PARSE_MODE = false
 // 解析模式：auto 自动识别 / single 强制单视频 / batch 强制主页批量
 const parseMode = ref<'auto' | 'single' | 'batch'>('auto')
 const parseModes: Array<{ label: string; value: 'auto' | 'single' | 'batch'; tip: string }> = [
