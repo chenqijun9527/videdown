@@ -243,7 +243,7 @@
               </div>
               <button
                 class="flex items-center gap-2 px-4 py-2 rounded-md h-9 font-headline font-semibold text-sm transition-all border-2 bg-tertiary-container/40 text-tertiary border-tertiary/30 hover:bg-tertiary-container/60 hover:border-tertiary/50 disabled:opacity-50 disabled:cursor-not-allowed"
-                :disabled="selectedBatchIds.size === 0 || isBatchDownloading"
+                :disabled="selectedBatchIds.size === 0 || isBatchDownloading || isParsing"
                 @click="startBatchDownload"
               >
                 <MaterialIcon v-if="isBatchDownloading" name="sync" :size="16" class="animate-spin" />
@@ -434,7 +434,17 @@
               <MaterialIcon name="sync" :size="16" class="animate-spin" />
               <span class="tracking-wide">{{ parseProgressText }}</span>
             </div>
-            <span class="font-mono text-primary font-bold">{{ parseProgress }}%</span>
+            <div class="flex items-center gap-2">
+              <span class="font-mono text-primary font-bold">{{ parseProgress }}%</span>
+              <button
+                v-if="multiParsing"
+                class="px-2 py-0.5 text-[11px] font-semibold rounded-full border border-error/40 text-error bg-error-container/20 hover:bg-error-container/40 transition-colors disabled:opacity-50"
+                :disabled="multiCancelRequested"
+                @click="cancelMultiParse"
+              >
+                {{ multiCancelRequested ? '停止中' : '停止' }}
+              </button>
+            </div>
           </div>
           <div class="h-1.5 w-full bg-surface-container-highest rounded-full overflow-hidden">
             <div 
@@ -712,8 +722,34 @@ const parseModes: Array<{ label: string; value: 'auto' | 'single' | 'batch'; tip
 const parseProgress = ref(0)
 // 解析进度文案（多链接解析时显示 i/N）
 const parseProgressText = ref('正在提取视频元数据...')
-// 多链接一次最多解析条数，防误粘长文
-const MULTI_LINK_LIMIT = 30
+// 多链接一次最多解析条数（链接再多也只取前 100 条）
+const MULTI_LINK_LIMIT = 100
+// 单条链接解析超时（毫秒）：超时即跳过，避免个别链接把整批卡死
+const MULTI_ITEM_TIMEOUT = 25000
+// 逐条解析之间的间隔（毫秒）：放慢节奏，减少被限流的概率
+const MULTI_ITEM_GAP = 200
+// 多链接解析进行中标记（用于显示"停止"按钮）
+const multiParsing = ref(false)
+const multiCancelRequested = ref(false)
+
+function sleep(ms: number) {
+  return new Promise<void>(resolve => setTimeout(resolve, ms))
+}
+
+// 给单条解析加超时保护：超时抛错，由调用方计为失败并继续下一条
+function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
+  return Promise.race([
+    p,
+    new Promise<T>((_, reject) => setTimeout(() => reject(new Error('解析超时')), ms)),
+  ])
+}
+
+// 停止多链接解析（已解析出的结果保留）
+function cancelMultiParse() {
+  if (!multiParsing.value) return
+  multiCancelRequested.value = true
+  parseProgressText.value = '正在停止...'
+}
 const videoInfo = ref<VideoInfo | null>(null)
 // 批量下载状态（抖音主页枚举）
 const batchResult = ref<VideoInfo | null>(null)
@@ -1076,7 +1112,7 @@ function extractUrls(text: string): string[] {
   return out
 }
 
-// 多链接解析：逐条走单视频解析（'single'），结果聚合成批量面板需要的结构
+// 多链接解析：逐条走单视频解析（'single'），结果聚合到批量面板（边解析边出列表）
 async function parseMultiVideos(links: string[]) {
   const total = links.length
   const limited = links.slice(0, MULTI_LINK_LIMIT)
@@ -1085,76 +1121,100 @@ async function parseMultiVideos(links: string[]) {
   }
 
   isParsing.value = true
+  multiParsing.value = true
+  multiCancelRequested.value = false
   parseProgress.value = 0
   parseProgressText.value = `正在解析 1/${limited.length} 条链接...`
   videoInfo.value = null
   selectedFormat.value = null
-  batchResult.value = null
   selectedBatchIds.value = new Set()
 
   const settings = JSON.parse(localStorage.getItem('settings') || '{}')
   const cookiesFile = settings.cookiesFile || ''
 
-  const items: BatchVideo[] = []
   const seenIds = new Set<string>()
   const failures: string[] = []
 
+  // 先把面板立起来（空列表），每解析成功一条就追加，避免长时间白屏以为卡死
+  batchResult.value = {
+    id: 'multi',
+    title: '多链接解析',
+    thumbnail: '',
+    webpageUrl: '',
+    formats: [],
+    isBatch: true,
+    isMulti: true,
+    batchVideos: [],
+  } as VideoInfo
+
   try {
     for (let i = 0; i < limited.length; i++) {
-      parseProgressText.value = `正在解析 ${i + 1}/${limited.length} 条链接...`
+      // 用户中途点"停止"
+      if (multiCancelRequested.value) {
+        console.log('[multi] 用户停止解析，已完成', i, '/', limited.length)
+        break
+      }
+
+      parseProgressText.value = `正在解析 ${i + 1}/${limited.length} 条链接（已完成 ${i} 条）...`
       parseProgress.value = Math.round((i / limited.length) * 100)
+
       try {
-        const info = await window.electronAPI.ytdlp.parse(limited[i], cookiesFile, 'single')
+        // 单条限时：避免某条链接让解析流程卡死，超时即跳过
+        const info = await withTimeout(
+          window.electronAPI.ytdlp.parse(limited[i], cookiesFile, 'single'),
+          MULTI_ITEM_TIMEOUT,
+        )
         const id = info?.id ? String(info.id) : ''
         if (!id) {
           failures.push(limited[i])
-          continue
+        } else if (seenIds.has(id)) {
+          // 同一视频的不同短链去重
+        } else {
+          seenIds.add(id)
+          const fmt = info.formats?.[0]
+          const item: BatchVideo = {
+            id,
+            title: info.title || '抖音视频',
+            cover: info.thumbnail || '',
+            duration: info.duration || 0,
+            url: info.webpageUrl || limited[i],
+            directUrl: fmt?.url,
+            qualityLabel: fmt?.quality,
+          }
+          // 追加到面板列表，并默认勾选
+          batchResult.value?.batchVideos?.push(item)
+          selectedBatchIds.value = new Set([...selectedBatchIds.value, id])
         }
-        // 同一视频的不同短链去重
-        if (seenIds.has(id)) continue
-        seenIds.add(id)
-        const fmt = info.formats?.[0]
-        items.push({
-          id,
-          title: info.title || '抖音视频',
-          cover: info.thumbnail || '',
-          duration: info.duration || 0,
-          url: info.webpageUrl || limited[i],
-          directUrl: fmt?.url,
-          qualityLabel: fmt?.quality,
-        })
       } catch (e: any) {
         console.log('[multi] 解析失败:', limited[i], e?.message || e)
         failures.push(limited[i])
       }
+
+      // 成功条数进度 + 少量间隔，避免短时间内高频打接口
+      parseProgress.value = Math.round(((i + 1) / limited.length) * 100)
+      if (i < limited.length - 1) await sleep(MULTI_ITEM_GAP)
     }
 
-    if (items.length === 0) {
+    const parsedCount = batchResult.value?.batchVideos?.length || 0
+
+    if (parsedCount === 0) {
+      batchResult.value = null
       alert('解析失败：未能从这些链接中解析出视频' + (failures.length ? `（${failures.length} 条失败）` : ''))
       return
     }
 
-    batchResult.value = {
-      id: 'multi',
-      title: '多链接解析',
-      thumbnail: '',
-      webpageUrl: '',
-      formats: [],
-      isBatch: true,
-      isMulti: true,
-      batchVideos: items,
-    } as VideoInfo
-    selectedBatchIds.value = new Set(items.map(v => v.id))
     batchSelectCount.value = ''
     videoInfo.value = null
     parseProgress.value = 100
 
     if (failures.length > 0) {
       const head = failures.slice(0, 5).map(l => l.slice(0, 60)).join('\n')
-      alert(`已解析 ${items.length} 个视频，${failures.length} 条链接解析失败：\n${head}${failures.length > 5 ? '\n...' : ''}`)
+      alert(`已解析 ${parsedCount} 个视频，${failures.length} 条链接解析失败：\n${head}${failures.length > 5 ? '\n...' : ''}`)
     }
   } finally {
     isParsing.value = false
+    multiParsing.value = false
+    multiCancelRequested.value = false
     parseProgressText.value = '正在提取视频元数据...'
   }
 }
