@@ -48,6 +48,7 @@ export interface VideoInfo {
   audioFormats?: AudioFormat[]
   isYoutube?: boolean
   isBatch?: boolean
+  isMulti?: boolean  // 多链接（多个单视频链接）解析结果，复用批量面板展示
   batchVideos?: BatchVideo[]
   batchTab?: string  // 批量枚举来源：post（作品）/ like（喜欢）/ favorite_collection（收藏）
   loginWall?: boolean  // 未登录受限：抖音只展示第一页作品

@@ -191,8 +191,8 @@
               </p>
             </div>
 
-            <!-- 列表来源切换：作品 / 喜欢 / 收藏 + 排序 -->
-            <div class="flex items-center gap-2 flex-wrap">
+            <!-- 列表来源切换：作品 / 喜欢 / 收藏 + 排序（多链接解析无此维度，隐藏） -->
+            <div v-if="!batchResult.isMulti" class="flex items-center gap-2 flex-wrap">
               <span class="text-[11px] text-on-surface-variant">列表来源：</span>
               <button
                 v-for="tab in batchTabs"
@@ -432,7 +432,7 @@
           <div class="flex justify-between items-center text-[12px] font-semibold">
             <div class="flex items-center gap-2 text-primary">
               <MaterialIcon name="sync" :size="16" class="animate-spin" />
-              <span class="tracking-wide">正在提取视频元数据...</span>
+              <span class="tracking-wide">{{ parseProgressText }}</span>
             </div>
             <span class="font-mono text-primary font-bold">{{ parseProgress }}%</span>
           </div>
@@ -710,6 +710,10 @@ const parseModes: Array<{ label: string; value: 'auto' | 'single' | 'batch'; tip
   { label: '主页批量', value: 'batch', tip: '强制按博主主页批量枚举' },
 ]
 const parseProgress = ref(0)
+// 解析进度文案（多链接解析时显示 i/N）
+const parseProgressText = ref('正在提取视频元数据...')
+// 多链接一次最多解析条数，防误粘长文
+const MULTI_LINK_LIMIT = 30
 const videoInfo = ref<VideoInfo | null>(null)
 // 批量下载状态（抖音主页枚举）
 const batchResult = ref<VideoInfo | null>(null)
@@ -1053,12 +1057,123 @@ function extractUrl(text: string): string {
   return cleanText
 }
 
+// 从粘贴文本中提取全部抖音单视频链接（保序去重，过滤主页链接）
+// 仅用于"多条单视频链接"场景；单链接与主页批量仍走原逻辑
+function extractUrls(text: string): string[] {
+  const cleanText = (text || '').replace(/锟斤拷|锟|斤|拷/g, '')
+  // 抖音单视频：短链 v.douyin.com/xxx、视频页 /video/ID、图文 /note/ID、图集 /slides/ID
+  const re = /https?:\/\/(?:v\.douyin\.com\/[A-Za-z0-9_\-]+|(?:www\.|m\.)?douyin\.com\/(?:video|note|slides)\/\d+[^\s<>"'，。]*)/gi
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const m of cleanText.matchAll(re)) {
+    const link = m[0].replace(/[.,;:)\]}>"'，。]+$/, '')
+    // 主页链接交给主页批量逻辑，这里跳过
+    if (/douyin\.com\/(?:share\/)?user\//.test(link)) continue
+    if (seen.has(link)) continue
+    seen.add(link)
+    out.push(link)
+  }
+  return out
+}
+
+// 多链接解析：逐条走单视频解析（'single'），结果聚合成批量面板需要的结构
+async function parseMultiVideos(links: string[]) {
+  const total = links.length
+  const limited = links.slice(0, MULTI_LINK_LIMIT)
+  if (total > MULTI_LINK_LIMIT) {
+    alert(`一次最多解析 ${MULTI_LINK_LIMIT} 个视频，已自动取前 ${MULTI_LINK_LIMIT} 条链接`)
+  }
+
+  isParsing.value = true
+  parseProgress.value = 0
+  parseProgressText.value = `正在解析 1/${limited.length} 条链接...`
+  videoInfo.value = null
+  selectedFormat.value = null
+  batchResult.value = null
+  selectedBatchIds.value = new Set()
+
+  const settings = JSON.parse(localStorage.getItem('settings') || '{}')
+  const cookiesFile = settings.cookiesFile || ''
+
+  const items: BatchVideo[] = []
+  const seenIds = new Set<string>()
+  const failures: string[] = []
+
+  try {
+    for (let i = 0; i < limited.length; i++) {
+      parseProgressText.value = `正在解析 ${i + 1}/${limited.length} 条链接...`
+      parseProgress.value = Math.round((i / limited.length) * 100)
+      try {
+        const info = await window.electronAPI.ytdlp.parse(limited[i], cookiesFile, 'single')
+        const id = info?.id ? String(info.id) : ''
+        if (!id) {
+          failures.push(limited[i])
+          continue
+        }
+        // 同一视频的不同短链去重
+        if (seenIds.has(id)) continue
+        seenIds.add(id)
+        const fmt = info.formats?.[0]
+        items.push({
+          id,
+          title: info.title || '抖音视频',
+          cover: info.thumbnail || '',
+          duration: info.duration || 0,
+          url: info.webpageUrl || limited[i],
+          directUrl: fmt?.url,
+          qualityLabel: fmt?.quality,
+        })
+      } catch (e: any) {
+        console.log('[multi] 解析失败:', limited[i], e?.message || e)
+        failures.push(limited[i])
+      }
+    }
+
+    if (items.length === 0) {
+      alert('解析失败：未能从这些链接中解析出视频' + (failures.length ? `（${failures.length} 条失败）` : ''))
+      return
+    }
+
+    batchResult.value = {
+      id: 'multi',
+      title: '多链接解析',
+      thumbnail: '',
+      webpageUrl: '',
+      formats: [],
+      isBatch: true,
+      isMulti: true,
+      batchVideos: items,
+    } as VideoInfo
+    selectedBatchIds.value = new Set(items.map(v => v.id))
+    batchSelectCount.value = ''
+    videoInfo.value = null
+    parseProgress.value = 100
+
+    if (failures.length > 0) {
+      const head = failures.slice(0, 5).map(l => l.slice(0, 60)).join('\n')
+      alert(`已解析 ${items.length} 个视频，${failures.length} 条链接解析失败：\n${head}${failures.length > 5 ? '\n...' : ''}`)
+    }
+  } finally {
+    isParsing.value = false
+    parseProgressText.value = '正在提取视频元数据...'
+  }
+}
+
 async function parseVideo() {
   if (!url.value || isParsing.value) return
-  
+
   // 标记已点击解析按钮，隐藏 YouTube 提示
   hasParsed.value = true
-  
+
+  // 多链接（多个抖音单视频链接）：走批量解析分支，不影响单链接/主页批量逻辑
+  const multiLinks = extractUrls(url.value)
+  if (multiLinks.length >= 2) {
+    // 输入框规范化为"每行一个链接"，避免原始聊天文本干扰再次解析
+    url.value = multiLinks.join('\n')
+    await parseMultiVideos(multiLinks)
+    return
+  }
+
   // 提取有效链接
   const extractedUrl = extractUrl(url.value)
   if (extractedUrl !== url.value) {
