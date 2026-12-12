@@ -212,13 +212,23 @@ function pickBestDouyinStream(brList: any[]): any {
 }
 
 // 解析 Netscape 格式 cookies 文件（Get cookies.txt 扩展导出的格式）
+// 注意：HttpOnly cookie 会被写成 "#HttpOnly_.douyin.com\t..."，
+// 这类行以 # 开头但并非注释，必须保留（sessionid / sid_tt 等登录态就是这个前缀）
 function parseNetscapeCookies(content: string): Array<{ domain: string; path: string; name: string; value: string }> {
   const cookies: Array<{ domain: string; path: string; name: string; value: string }> = []
   for (const line of content.split('\n')) {
-    const t = line.trim()
-    if (!t || t.startsWith('#')) continue
+    let t = line.replace(/^\ufeff/, '').trim()
+    if (!t) continue
+    if (t.startsWith('#HttpOnly_')) {
+      // 去掉标记，按普通 cookie 处理
+      t = t.slice('#HttpOnly_'.length)
+    } else if (t.startsWith('#')) {
+      // 真注释（含文件头）跳过
+      continue
+    }
     const parts = t.split('\t')
     if (parts.length < 7) continue
+    if (!parts[5]?.trim() || !parts[0]?.trim()) continue
     cookies.push({
       domain: parts[0].trim(),
       path: parts[2].trim(),
@@ -229,9 +239,83 @@ function parseNetscapeCookies(content: string): Array<{ domain: string; path: st
   return cookies
 }
 
+// cookie 导入结果（用于向界面反馈"到底有没有生效"，避免静默失败）
+interface CookieImportResult {
+  configured: boolean        // 设置里是否配置了 cookie 文件
+  path: string               // 配置的路径
+  total: number              // 文件里可解析的 cookie 总数
+  douyin: number             // 抖音域 cookie 数
+  hasSession: boolean        // 是否包含 sessionid（登录态关键 cookie）
+  applied: number            // 实际写入浏览器的条数
+  error?: string             // 失败原因（未配置/文件不存在/读取失败/无有效 cookie）
+}
+
+// 把 cookies.txt 导入到页面（douyin 域），逐条写入避免"一条非法拖垮全部"
+async function importDouyinCookies(page: any, cookiesFile?: string): Promise<CookieImportResult> {
+  const info: CookieImportResult = {
+    configured: !!cookiesFile,
+    path: cookiesFile || '',
+    total: 0,
+    douyin: 0,
+    hasSession: false,
+    applied: 0,
+  }
+  if (!cookiesFile) {
+    info.error = '未配置 cookie 文件'
+    console.log('[cookie] 未配置 cookies 文件，按未登录状态解析')
+    return info
+  }
+  if (!fs.existsSync(cookiesFile)) {
+    info.error = `cookie 文件不存在：${cookiesFile}`
+    console.log('[cookie]', info.error)
+    return info
+  }
+
+  let all: ReturnType<typeof parseNetscapeCookies> = []
+  try {
+    all = parseNetscapeCookies(fs.readFileSync(cookiesFile, 'utf8'))
+  } catch (e: any) {
+    info.error = `cookie 文件读取失败：${e?.message || e}`
+    console.log('[cookie]', info.error)
+    return info
+  }
+  info.total = all.length
+  const dy = all.filter(c => c.domain.includes('douyin.com'))
+  info.douyin = dy.length
+  info.hasSession = dy.some(c => c.name === 'sessionid')
+  if (dy.length === 0) {
+    info.error = 'cookie 文件里没有抖音（douyin.com）域的 cookie'
+    console.log('[cookie]', info.error)
+    return info
+  }
+
+  // 先整批写入（快），失败再逐条重试（防止个别非法 cookie 导致整体丢失）
+  try {
+    await page.setCookie(...dy.map(c => ({ name: c.name, value: c.value, domain: c.domain, path: c.path || '/' })))
+    info.applied = dy.length
+  } catch (e: any) {
+    console.log('[cookie] 批量写入失败，改为逐条写入:', e?.message || e)
+    for (const c of dy) {
+      try {
+        await page.setCookie({ name: c.name, value: c.value, domain: c.domain, path: c.path || '/' })
+        info.applied++
+      } catch (e2: any) {
+        // 单条非法，跳过
+      }
+    }
+  }
+
+  console.log(
+    '[cookie] 导入完成: 文件可用', info.total, '条 | 抖音域', info.douyin,
+    '条 | 实际写入', info.applied, '条 | 含 sessionid:', info.hasSession ? '是' : '否',
+  )
+  if (!info.hasSession) info.error = 'cookie 中缺少 sessionid，可能导出时未登录抖音'
+  else if (info.applied === 0) info.error = 'cookie 写入浏览器失败'
+  return info
+}
+
 // 检查是否是快手链接
-function isKuaishouUrl(url: string): boolean {
-  return url.includes('kuaishou.com') || url.includes('v.kuaishou.com')
+function isKuaishouUrl(url: string): boolean {  return url.includes('kuaishou.com') || url.includes('v.kuaishou.com')
 }
 
 // 检查是否是B站链接（保留供将来使用）
@@ -1174,23 +1258,7 @@ async function parseDouyinProfile(url: string, cookiesFile?: string): Promise<an
     await page.setViewport({ width: 1280, height: 800 })
 
     // 登录态：从 cookies.txt 导入（user/self 的收藏/喜欢页需要）
-    if (cookiesFile && fs.existsSync(cookiesFile)) {
-      try {
-        const content = fs.readFileSync(cookiesFile, 'utf8')
-        const cookies = parseNetscapeCookies(content).filter(c => c.domain.includes('douyin.com'))
-        if (cookies.length > 0) {
-          await page.setCookie(...cookies.map(c => ({
-            name: c.name,
-            value: c.value,
-            domain: c.domain,
-            path: c.path || '/',
-          })))
-          console.log('[douyin:profile] 已导入', cookies.length, '条抖音 cookie')
-        }
-      } catch (e) {
-        console.log('[douyin:profile] cookie 导入失败:', e)
-      }
-    }
+    const cookieInfo = await importDouyinCookies(page, cookiesFile)
 
     const cdp = await page.createCDPSession()
     await cdp.send('Network.enable', { maxPostDataSize: 65536 })
@@ -1392,12 +1460,23 @@ async function parseDouyinProfile(url: string, cookiesFile?: string): Promise<an
     // 登录墙检测、总作品数、作者昵称
     let loginWall = false
     let totalWorks = 0
+    // 页面自身是否仍显示"登录"入口（与 cookie 状态互相印证）
+    let pageLoggedOut = false
     try {
       const wallInfo = await page.evaluate(() => {
+        // 登录墙判定：必须是"可见"的短文本节点。
+        // 老写法只要任意 div/span（含隐藏弹窗模板、body 级容器）文本包含
+        // "登录后查看更多"就算，容易把已经登录的页面误判成登录墙。
         let wall = false
         for (const el of document.querySelectorAll('div, span')) {
           const txt = (el.textContent || '').trim()
-          if (txt.includes('登录后查看更多')) { wall = true; break }
+          if (!txt.includes('登录后查看更多')) continue
+          if (txt.length > 200) continue // 容器节点，跳过
+          const st = getComputedStyle(el)
+          const rect = el.getBoundingClientRect()
+          const visible = !!(el as HTMLElement).offsetParent && rect.width > 0 && rect.height > 0
+            && st.display !== 'none' && st.visibility !== 'hidden' && st.opacity !== '0'
+          if (visible) { wall = true; break }
         }
         // 从 tab 文本提取总作品数（如"作品310"）
         let total = 0
@@ -1405,13 +1484,23 @@ async function parseDouyinProfile(url: string, cookiesFile?: string): Promise<an
           const m = (el.textContent || '').match(/^作品(\d+)/)
           if (m) { total = parseInt(m[1]); break }
         }
-        return { wall, total }
+        // 未登录特征：页面上还能看到"登录"引导按钮
+        const loggedOut = !!document.querySelector('[data-e2e="login-button"], [data-e2e="login-guide"]')
+        return { wall, total, loggedOut }
       })
       loginWall = wallInfo?.wall || false
       totalWorks = wallInfo?.total || 0
+      pageLoggedOut = wallInfo?.loggedOut || false
     } catch (e) {
       // 忽略
     }
+    console.log(
+      '[douyin:profile] 登录态自检: cookie 写入', cookieInfo.applied, '条',
+      '| 含 sessionid:', cookieInfo.hasSession ? '是' : '否',
+      '| 页面未登录入口:', pageLoggedOut ? '有（仍可能是未登录）' : '无',
+      '| 判定登录墙:', loginWall,
+      cookieInfo.error ? `| cookie 问题: ${cookieInfo.error}` : '',
+    )
 
     let authorName = ''
     try {
@@ -1481,6 +1570,15 @@ async function parseDouyinProfile(url: string, cookiesFile?: string): Promise<an
       batchVideos: videos,
       loginWall: loginWall,
       totalWorks: totalWorks,
+      // cookie 导入实况：前端据此提示"cookie 有没有生效"，避免只看到"请登录"
+      cookieInfo: {
+        configured: cookieInfo.configured,
+        douyin: cookieInfo.douyin,
+        applied: cookieInfo.applied,
+        hasSession: cookieInfo.hasSession,
+        error: cookieInfo.error,
+      },
+      pageLoggedOut: pageLoggedOut,
       source: 'douyin-profile',
     }
   } finally {

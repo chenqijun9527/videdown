@@ -180,15 +180,24 @@
             <!-- 登录墙提示：未登录只能看第一页 -->
             <div v-if="batchResult.loginWall" class="flex items-start gap-2 p-3 bg-amber-container/30 rounded-md border border-amber/30">
               <MaterialIcon name="info" :size="16" class="text-amber flex-shrink-0 mt-0.5" />
-              <p class="text-xs text-on-surface leading-relaxed">
-                未登录状态抖音只开放第一页作品
-                <template v-if="batchResult.totalWorks">（已获取 {{ batchResult.batchVideos?.length || 0 }} / {{ batchResult.totalWorks }} 个）</template>。
-                用 Get cookies.txt 插件在已登录的抖音网页导出 cookies，到设置中导入后重新解析，即可获取全部作品。
-                <button
-                  class="ml-1 text-amber underline underline-offset-2 hover:text-amber/80 transition-colors"
-                  @click="goToSettings"
-                >去设置导入</button>
-              </p>
+              <div class="flex-1">
+                <p class="text-xs text-on-surface leading-relaxed">
+                  未登录状态抖音只开放第一页作品
+                  <template v-if="batchResult.totalWorks">（已获取 {{ batchResult.batchVideos?.length || 0 }} / {{ batchResult.totalWorks }} 个）</template>。
+                  <template v-if="batchResult.cookieInfo?.error">检测到 cookie 未生效：{{ batchResult.cookieInfo.error }}。</template>
+                  <template v-else>cookie 已导入但仍被判为未登录，可能是导出时未登录或已过期。</template>
+                </p>
+                <p class="text-[11px] text-on-surface-variant mt-1 leading-relaxed">
+                  cookie 状态：{{ describeCookieInfo(batchResult.cookieInfo) }}
+                </p>
+                <p class="text-xs text-on-surface leading-relaxed mt-1">
+                  用 Get cookies.txt 插件在已登录的抖音网页导出 cookies，到设置中导入后重新解析，即可获取全部作品。
+                  <button
+                    class="ml-1 text-amber underline underline-offset-2 hover:text-amber/80 transition-colors"
+                    @click="goToSettings"
+                  >去设置导入</button>
+                </p>
+              </div>
             </div>
 
             <!-- 列表来源切换：作品 / 喜欢 / 收藏 + 排序（多链接解析无此维度，隐藏） -->
@@ -807,6 +816,15 @@ function setBatchSort(mode: 'hot' | 'time') {
   }
   // 排序后重新应用"勾选前 N 个"（若已输入）
   if (batchSelectCount.value.trim()) applyBatchSelectCount()
+}
+
+// cookie 状态文案：让"配了 cookie 仍被提示登录"的情况一眼可查
+function describeCookieInfo(info?: VideoInfo['cookieInfo']) {
+  if (!info) return '未知（未收到 cookie 信息）'
+  if (!info.configured) return '未配置 cookie 文件'
+  if (info.applied === 0) return info.error || 'cookie 未写入浏览器'
+  if (!info.hasSession) return `已写入 ${info.applied} 条，但缺少 sessionid（导出时可能未登录）`
+  return `已写入 ${info.applied} 条抖音 cookie（含 sessionid）`
 }
 
 // 数字缩写：12051 -> 1.2万

@@ -53,6 +53,15 @@ export interface VideoInfo {
   batchTab?: string  // 批量枚举来源：post（作品）/ like（喜欢）/ favorite_collection（收藏）
   loginWall?: boolean  // 未登录受限：抖音只展示第一页作品
   totalWorks?: number  // 作者总作品数（从 tab 文本提取）
+  // cookie 导入实况（抖音主页枚举返回）
+  cookieInfo?: {
+    configured: boolean   // 设置里是否配置了 cookie 文件
+    douyin: number        // cookie 文件里抖音域条数
+    applied: number       // 实际写入浏览器的条数
+    hasSession: boolean   // 是否含 sessionid（登录态关键）
+    error?: string        // 未配置 / 文件不存在 / 缺少 sessionid 等
+  }
+  pageLoggedOut?: boolean // 页面仍显示"登录"入口（辅助判断是否真的未登录）
 }
 
 // 批量下载的视频条目（抖音主页枚举结果）
