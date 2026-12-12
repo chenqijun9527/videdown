@@ -18,6 +18,52 @@ process.env.VITE_PUBLIC = VITE_DEV_SERVER_URL ? path.join(process.env.APP_ROOT, 
 
 let win: BrowserWindow | null
 
+// ===== 主进程日志落盘 =====
+// 解析失败（尤其抖音登录墙/风控）只在终端里，事后无法复盘。
+// 这里把 console.log/error 同步写入 userData/main.log，超过 5MB 自动轮转。
+let LOG_PATH = ''
+function installFileLogger() {
+  try {
+    LOG_PATH = path.join(app.getPath('userData'), 'main.log')
+  } catch {
+    return
+  }
+  const stringify = (v: any): string => {
+    if (typeof v === 'string') return v
+    if (v instanceof Error) return v.stack || v.message
+    try {
+      return JSON.stringify(v)
+    } catch {
+      return String(v)
+    }
+  }
+  const write = (level: string, args: any[]) => {
+    try {
+      const line = `[${new Date().toISOString()}] ${level} ${args.map(stringify).join(' ')}\n`
+      try {
+        if (fs.statSync(LOG_PATH).size > 5 * 1024 * 1024) fs.renameSync(LOG_PATH, LOG_PATH + '.1')
+      } catch {
+        // 文件不存在，忽略
+      }
+      fs.appendFileSync(LOG_PATH, line)
+    } catch {
+      // 写日志失败不能影响主流程
+    }
+  }
+  const origLog = console.log.bind(console)
+  const origErr = console.error.bind(console)
+  console.log = (...args: any[]) => {
+    origLog(...args)
+    write('INFO', args)
+  }
+  console.error = (...args: any[]) => {
+    origErr(...args)
+    write('ERROR', args)
+  }
+  console.log('[log] 日志文件:', LOG_PATH)
+}
+installFileLogger()
+
 // 获取 yt-dlp 路径
 function getYtDlpPath(): string {
   const possiblePaths = [
@@ -314,6 +360,23 @@ async function importDouyinCookies(page: any, cookiesFile?: string): Promise<Coo
   return info
 }
 
+// 可疑状态（登录墙/空列表）时把页面截图 + HTML 落到 userData/shots，
+// 事后可以直接看抖音到底返回了什么（验证码、登录弹窗还是真的要登录）
+async function dumpPageSnapshot(page: any, tag: string): Promise<string> {
+  try {
+    const dir = path.join(app.getPath('userData'), 'shots')
+    fs.mkdirSync(dir, { recursive: true })
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)
+    const base = path.join(dir, `${tag}-${stamp}`)
+    await page.screenshot({ path: `${base}.png`, fullPage: false }).catch(() => {})
+    const html = await page.content().catch(() => '')
+    if (html) fs.writeFileSync(`${base}.html`, html)
+    return base
+  } catch {
+    return ''
+  }
+}
+
 // 检查是否是快手链接
 function isKuaishouUrl(url: string): boolean {  return url.includes('kuaishou.com') || url.includes('v.kuaishou.com')
 }
@@ -341,7 +404,19 @@ function ensureDownloadDir(dir: string): string {
 const activeDownloads = new Map<string, any>()
 
 // 发送下载进度到所有窗口
+// 节流：同一任务 150ms 内最多推一次普通进度（状态变化/完成始终推送），
+// 批量下载时避免高频 IPC 把渲染进程压垮
+const lastProgressSent = new Map<string, number>()
 function sendDownloadProgress(data: any) {
+  const key = data?.taskId || ''
+  const isStateChange = data?.status && data.status !== 'downloading'
+  if (key && !isStateChange) {
+    const now = Date.now()
+    const last = lastProgressSent.get(key) || 0
+    if (now - last < 150) return
+    lastProgressSent.set(key, now)
+    if (lastProgressSent.size > 500) lastProgressSent.clear()
+  }
   const windows = BrowserWindow.getAllWindows()
   windows.forEach(window => {
     if (!window.isDestroyed()) {
@@ -369,12 +444,42 @@ function createWindow() {
     win?.webContents.send('main-process-message', (new Date).toLocaleString())
   })
 
+  // 渲染进程崩溃（最常见是内存爆掉，表现为"程序突然自己退出"）：
+  // 记录原因并自动重载界面，而不是让主进程跟着退掉。
+  win.webContents.on('render-process-gone', (_e, details) => {
+    console.error('[crash] 渲染进程退出:', JSON.stringify(details))
+    if (details.reason !== 'clean-exit' && win && !win.isDestroyed()) {
+      console.log('[crash] 自动重载界面...')
+      win.webContents.reload()
+    }
+  })
+  win.webContents.on('unresponsive', () => {
+    console.error('[crash] 渲染进程无响应（可能是列表过大或死循环）')
+  })
+  win.on('closed', () => {
+    console.log('[app] 主窗口已关闭')
+  })
+
   if (VITE_DEV_SERVER_URL) {
     win.loadURL(VITE_DEV_SERVER_URL)
   } else {
     win.loadFile(path.join(RENDERER_DIST, 'index.html'))
   }
 }
+
+// 主进程级异常兜底：不静默崩溃，先把堆栈落到 main.log
+process.on('uncaughtException', (err) => {
+  console.error('[crash] uncaughtException:', err?.stack || err)
+})
+process.on('unhandledRejection', (reason: any) => {
+  console.error('[crash] unhandledRejection:', reason?.stack || reason)
+})
+app.on('child-process-gone', (_e, details) => {
+  console.error('[crash] 子进程退出:', JSON.stringify(details))
+})
+app.on('before-quit', () => {
+  console.log('[app] 应用即将退出')
+})
 
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') {
@@ -1443,10 +1548,121 @@ async function parseDouyinProfile(url: string, cookiesFile?: string): Promise<an
     mergeDomItems(await extractDomItems())
 
     let videos = [...videoMap.values()]
-    if (videos.length === 0) {
-      throw new Error('未枚举到视频（user/self 的收藏/喜欢页需要登录态：请在设置中导入 cookies.txt 后重试）')
+
+    // 页面信息必须在升级循环之前提取（升级循环会跳转到视频页，页面元素会变）：
+    // 登录墙检测、总作品数、作者昵称
+    let loginWall = false
+    let totalWorks = 0
+    // 页面自身是否仍显示"登录"入口（与 cookie 状态互相印证）
+    let pageLoggedOut = false
+    // 命中的登录墙文案（便于判断是"登录后查看更多"还是其它提示）
+    let wallText = ''
+
+    // 登录墙检测：只认"可见 + 短文本"的节点，且排除页脚推荐区。
+    // 老写法只要任意 div/span（含隐藏弹窗模板、body 级容器）文本包含
+    // "登录后查看更多"就算，容易把已经登录的页面误判成登录墙。
+    const probeProfileState = () => page.evaluate(() => {
+      let wall = false
+      let wallText = ''
+      for (const el of document.querySelectorAll('div, span')) {
+        const txt = (el.textContent || '').trim()
+        if (!txt.includes('登录后查看更多')) continue
+        if (txt.length > 200) continue // 容器节点，跳过
+        if ((el as HTMLElement).closest('[class*="user-page-footer"]')) continue
+        const st = getComputedStyle(el)
+        const rect = el.getBoundingClientRect()
+        const visible = !!(el as HTMLElement).offsetParent && rect.width > 0 && rect.height > 0
+          && st.display !== 'none' && st.visibility !== 'hidden' && st.opacity !== '0'
+        if (visible) { wall = true; wallText = txt.slice(0, 60); break }
+      }
+      // 从 tab 文本提取总作品数（如"作品310"）
+      let total = 0
+      for (const el of document.querySelectorAll('[class*="semi-tabs-tab"], [role="tab"]')) {
+        const m = (el.textContent || '').match(/^作品(\d+)/)
+        if (m) { total = parseInt(m[1]); break }
+      }
+      // 未登录特征：页面上还能看到"登录"引导按钮
+      const loggedOut = !!document.querySelector('[data-e2e="login-button"], [data-e2e="login-guide"]')
+      // 作品卡片数量：拿到卡片就说明列表是正常开放的
+      let cards = 0
+      for (const a of document.querySelectorAll('a[href*="/video/"]')) {
+        if ((a as HTMLElement).closest('[class*="user-page-footer"]')) continue
+        const m = a.getAttribute('href')?.match(/\/video\/(\d+)/)
+        if (m) cards++
+      }
+      return { wall, total, loggedOut, wallText, cards }
+    })
+
+    try {
+      const wallInfo = await probeProfileState()
+      loginWall = wallInfo?.wall || false
+      totalWorks = wallInfo?.total || 0
+      pageLoggedOut = wallInfo?.loggedOut || false
+      wallText = wallInfo?.wallText || ''
+      // 已拿到作品卡片/已枚举到足够条目时，页面不可能是登录墙
+      // （抖音只在受限时才插这段文案，防止列表尾部文案造成误报）
+      if ((wallInfo?.cards || 0) >= 8 || videos.length >= 8) loginWall = false
+    } catch (e) {
+      // 忽略
     }
 
+    // 命中疑似登录墙 / 一条都没枚举到：先存现场，再刷新重试一次。
+    // 抖音对短时间高频访问会临时降级成登录墙（cookie 并未失效），
+    // 重新加载页面通常能恢复正常。
+    if (loginWall || videos.length === 0) {
+      const snap = await dumpPageSnapshot(page, 'douyin-profile-wall')
+      console.log(
+        '[douyin:profile] 疑似登录墙/空列表 | 枚举到', videos.length, '个 | 可见墙文案:',
+        wallText || '(无)', '| 卡片:', '见快照', '| 快照:', snap || '(保存失败)',
+      )
+      try {
+        console.log('[douyin:profile] 刷新后重试一次...')
+        lastHasMore = true
+        await page.reload({ waitUntil: 'domcontentloaded', timeout: 25000 })
+        await new Promise(r => setTimeout(r, 6000))
+        await page.evaluate((tabName: string) => {
+          const tabs = [...document.querySelectorAll('[class*="semi-tabs-tab"], [role="tab"]')] as HTMLElement[]
+          for (const t of tabs) {
+            if ((t.textContent || '').trim().startsWith(tabName)) {
+              try { t.click() } catch { /* 忽略 */ }
+            }
+          }
+        }, targetTabName)
+        await new Promise(r => setTimeout(r, 5000))
+        mergeDomItems(await extractDomItems())
+        for (let i = 0; i < 3; i++) {
+          await page.evaluate(() => {
+            window.scrollTo(0, document.body.scrollHeight)
+            const sc = document.querySelector('[class*="route-sc"]') as HTMLElement | null
+            if (sc) sc.scrollTop = sc.scrollHeight
+          })
+          await new Promise(r => setTimeout(r, 2000))
+          mergeDomItems(await extractDomItems())
+        }
+        const again = await probeProfileState()
+        loginWall = (again?.wall || false) && (again?.cards || 0) < 8 && videoMap.size < 8
+        totalWorks = again?.total || totalWorks
+        pageLoggedOut = again?.loggedOut || false
+        wallText = again?.wallText || ''
+        console.log(
+          '[douyin:profile] 重试后: 枚举到', videoMap.size, '个 | 卡片:', again?.cards || 0,
+          '| 判定登录墙:', loginWall, '| 墙文案:', wallText || '(无)',
+        )
+      } catch (e: any) {
+        console.log('[douyin:profile] 重试失败:', e?.message || e)
+      }
+    }
+
+    // 重试后重新收集（可能补到了新条目），并统一排序
+    videos = [...videoMap.values()]
+    if (videos.length === 0) {
+      throw new Error(
+        `未获取到作品列表（cookie 已写入 ${cookieInfo.applied} 条`
+        + `${cookieInfo.hasSession ? '，含 sessionid' : '，但缺少 sessionid'}`
+        + `${loginWall ? '，页面显示登录限制' : ''}）。`
+        + '抖音可能对该访问触发了风控，请稍等 1~2 分钟再试，或重新导出 cookie',
+      )
+    }
     // 默认按热度排序：点赞数优先、收藏数次之；
     // 无热度数据的条目（DOM 兜底提取）排在后面
     videos = videos.sort((a, b) => {
@@ -1456,49 +1672,12 @@ async function parseDouyinProfile(url: string, cookiesFile?: string): Promise<an
       return (b.collectCount || 0) - (a.collectCount || 0)
     })
 
-    // 页面信息必须在升级循环之前提取（升级循环会跳转到视频页，页面元素会变）：
-    // 登录墙检测、总作品数、作者昵称
-    let loginWall = false
-    let totalWorks = 0
-    // 页面自身是否仍显示"登录"入口（与 cookie 状态互相印证）
-    let pageLoggedOut = false
-    try {
-      const wallInfo = await page.evaluate(() => {
-        // 登录墙判定：必须是"可见"的短文本节点。
-        // 老写法只要任意 div/span（含隐藏弹窗模板、body 级容器）文本包含
-        // "登录后查看更多"就算，容易把已经登录的页面误判成登录墙。
-        let wall = false
-        for (const el of document.querySelectorAll('div, span')) {
-          const txt = (el.textContent || '').trim()
-          if (!txt.includes('登录后查看更多')) continue
-          if (txt.length > 200) continue // 容器节点，跳过
-          const st = getComputedStyle(el)
-          const rect = el.getBoundingClientRect()
-          const visible = !!(el as HTMLElement).offsetParent && rect.width > 0 && rect.height > 0
-            && st.display !== 'none' && st.visibility !== 'hidden' && st.opacity !== '0'
-          if (visible) { wall = true; break }
-        }
-        // 从 tab 文本提取总作品数（如"作品310"）
-        let total = 0
-        for (const el of document.querySelectorAll('[class*="semi-tabs-tab"], [role="tab"]')) {
-          const m = (el.textContent || '').match(/^作品(\d+)/)
-          if (m) { total = parseInt(m[1]); break }
-        }
-        // 未登录特征：页面上还能看到"登录"引导按钮
-        const loggedOut = !!document.querySelector('[data-e2e="login-button"], [data-e2e="login-guide"]')
-        return { wall, total, loggedOut }
-      })
-      loginWall = wallInfo?.wall || false
-      totalWorks = wallInfo?.total || 0
-      pageLoggedOut = wallInfo?.loggedOut || false
-    } catch (e) {
-      // 忽略
-    }
     console.log(
       '[douyin:profile] 登录态自检: cookie 写入', cookieInfo.applied, '条',
       '| 含 sessionid:', cookieInfo.hasSession ? '是' : '否',
       '| 页面未登录入口:', pageLoggedOut ? '有（仍可能是未登录）' : '无',
       '| 判定登录墙:', loginWall,
+      wallText ? `| 墙文案: ${wallText}` : '',
       cookieInfo.error ? `| cookie 问题: ${cookieInfo.error}` : '',
     )
 

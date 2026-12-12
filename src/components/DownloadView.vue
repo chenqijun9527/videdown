@@ -182,16 +182,23 @@
               <MaterialIcon name="info" :size="16" class="text-amber flex-shrink-0 mt-0.5" />
               <div class="flex-1">
                 <p class="text-xs text-on-surface leading-relaxed">
-                  未登录状态抖音只开放第一页作品
-                  <template v-if="batchResult.totalWorks">（已获取 {{ batchResult.batchVideos?.length || 0 }} / {{ batchResult.totalWorks }} 个）</template>。
-                  <template v-if="batchResult.cookieInfo?.error">检测到 cookie 未生效：{{ batchResult.cookieInfo.error }}。</template>
-                  <template v-else>cookie 已导入但仍被判为未登录，可能是导出时未登录或已过期。</template>
+                  <template v-if="batchResult.cookieInfo?.error">
+                    未登录状态抖音只开放第一页作品
+                    <template v-if="batchResult.totalWorks">（已获取 {{ batchResult.batchVideos?.length || 0 }} / {{ batchResult.totalWorks }} 个）</template>。
+                    检测到 cookie 未生效：{{ batchResult.cookieInfo.error }}。
+                  </template>
+                  <template v-else>
+                    抖音返回了登录限制
+                    <template v-if="batchResult.totalWorks">（已获取 {{ batchResult.batchVideos?.length || 0 }} / {{ batchResult.totalWorks }} 个）</template>。
+                    cookie 已成功写入且包含 sessionid，通常不是 cookie 失效，而是短时间访问过频触发的临时风控——等 1~2 分钟再解析一次往往就正常了。
+                  </template>
                 </p>
                 <p class="text-[11px] text-on-surface-variant mt-1 leading-relaxed">
                   cookie 状态：{{ describeCookieInfo(batchResult.cookieInfo) }}
                 </p>
                 <p class="text-xs text-on-surface leading-relaxed mt-1">
-                  用 Get cookies.txt 插件在已登录的抖音网页导出 cookies，到设置中导入后重新解析，即可获取全部作品。
+                  <template v-if="batchResult.cookieInfo?.error">用 Get cookies.txt 插件在已登录的抖音网页导出 cookies，到设置中导入后重新解析，即可获取全部作品。</template>
+                  <template v-else>若反复出现，请重新导出一次 cookie 再导入（旧 cookie 可能已被抖音标记）。</template>
                   <button
                     class="ml-1 text-amber underline underline-offset-2 hover:text-amber/80 transition-colors"
                     @click="goToSettings"
@@ -263,7 +270,7 @@
 
             <div class="flex flex-col gap-1 max-h-96 overflow-y-auto pr-1">
               <label
-                v-for="item in batchResult.batchVideos"
+                v-for="item in visibleBatchVideos"
                 :key="item.id"
                 class="flex items-center gap-3 p-2 rounded-md cursor-pointer transition-colors border"
                 :class="selectedBatchIds.has(item.id) ? 'bg-surface-container-highest/50 border-primary/30' : 'bg-surface-container-lowest border-outline-variant/20 hover:border-primary/40'"
@@ -291,6 +298,16 @@
                   {{ formatDuration(item.duration) }}
                 </span>
               </label>
+            </div>
+
+            <!-- 大列表分批渲染：避免一次渲染上千条封面导致内存爆掉 -->
+            <div v-if="hasMoreBatchVideos" class="flex justify-center">
+              <button
+                class="text-[11px] text-primary border border-primary/30 rounded-md px-3 py-1.5 hover:bg-primary-container/30 transition-colors"
+                @click="batchRenderLimit += BATCH_RENDER_STEP"
+              >
+                加载更多（已显示 {{ visibleBatchVideos.length }} / {{ batchResult.batchVideos?.length }}）
+              </button>
             </div>
           </div>
 
@@ -763,6 +780,16 @@ const videoInfo = ref<VideoInfo | null>(null)
 // 批量下载状态（抖音主页枚举）
 const batchResult = ref<VideoInfo | null>(null)
 const selectedBatchIds = ref<Set<string>>(new Set())
+// 列表渲染窗口：主页枚举可能一次拿到 1600+ 条，全部渲染（每条都带远程封面图）
+// 会把渲染进程内存吃满导致闪退，这里默认只渲染前 200 条，其余"加载更多"分批展示
+const BATCH_RENDER_STEP = 200
+const batchRenderLimit = ref(BATCH_RENDER_STEP)
+const visibleBatchVideos = computed(() =>
+  (batchResult.value?.batchVideos || []).slice(0, batchRenderLimit.value)
+)
+const hasMoreBatchVideos = computed(() =>
+  (batchResult.value?.batchVideos?.length || 0) > batchRenderLimit.value
+)
 const batchAllSelected = computed(() => {
   const list = batchResult.value?.batchVideos || []
   return list.length > 0 && selectedBatchIds.value.size === list.length
@@ -976,10 +1003,16 @@ async function handleContextMenuAction(action: string) {
 // Click outside to close context menu
 onMounted(() => {
   document.addEventListener('click', hideContextMenu)
+  // 全局只订阅一次下载进度，按 taskId 分发给对应任务
+  if (!stopProgressListener) {
+    stopProgressListener = window.electronAPI.onDownloadProgress(dispatchDownloadProgress)
+  }
 })
 
 onUnmounted(() => {
   document.removeEventListener('click', hideContextMenu)
+  stopProgressListener?.()
+  stopProgressListener = null
 })
 
 // Download Tasks
@@ -991,22 +1024,24 @@ const selectedTaskIds = ref<Set<string>>(new Set())
 const isRetrying = ref(false)
 const isCleaningTemp = ref(false)
 
-// 队列上限：超过后自动移除最早完成的任务，防止任务积压导致界面卡顿
-const MAX_TASKS = 200
+// 队列清理：已完成任务最多只留最近 20 条记录，防止任务积压导致界面卡顿
+// 注意：下载中/等待中/暂停/失败的任务一律保留，只裁剪"已成功"的历史记录
+const MAX_COMPLETED_TASKS = 20
+function pruneCompletedTasks() {
+  const completed = downloadTasks.value.filter(t => t.status === 'completed')
+  if (completed.length <= MAX_COMPLETED_TASKS) return
+  // 列表最新在前，末尾即最早完成的，从末尾裁掉
+  const removeIds = new Set(completed.slice(MAX_COMPLETED_TASKS).map(t => t.id))
+  downloadTasks.value = downloadTasks.value.filter(t => !removeIds.has(t.id))
+  if (selectedTaskIds.value.size > 0) {
+    const next = new Set(selectedTaskIds.value)
+    for (const id of removeIds) next.delete(id)
+    selectedTaskIds.value = next
+  }
+}
 function pushTask(task: DownloadTask) {
   downloadTasks.value.unshift(task)
-  if (downloadTasks.value.length <= MAX_TASKS) return
-  const overflow = downloadTasks.value.length - MAX_TASKS
-  // 从队尾（最早添加）找已完成任务移除
-  const removeIds = new Set<string>()
-  for (let i = downloadTasks.value.length - 1; i >= 0 && removeIds.size < overflow; i--) {
-    if (downloadTasks.value[i].status === 'completed') {
-      removeIds.add(downloadTasks.value[i].id)
-    }
-  }
-  if (removeIds.size > 0) {
-    downloadTasks.value = downloadTasks.value.filter(t => !removeIds.has(t.id))
-  }
+  pruneCompletedTasks()
 }
 
 // 清理非法文件名字符
@@ -1146,6 +1181,7 @@ async function parseMultiVideos(links: string[]) {
   videoInfo.value = null
   selectedFormat.value = null
   selectedBatchIds.value = new Set()
+  batchRenderLimit.value = BATCH_RENDER_STEP
 
   const settings = JSON.parse(localStorage.getItem('settings') || '{}')
   const cookiesFile = settings.cookiesFile || ''
@@ -1281,6 +1317,7 @@ async function parseVideo() {
     // 抖音主页枚举结果：进入批量下载面板
     if (info.isBatch && info.batchVideos && info.batchVideos.length > 0) {
       batchResult.value = info
+      batchRenderLimit.value = BATCH_RENDER_STEP
       selectedBatchIds.value = new Set(info.batchVideos.map((v: BatchVideo) => v.id))
       batchSelectCount.value = ''
       videoInfo.value = null
@@ -1318,7 +1355,10 @@ async function parseVideo() {
     let errorMsg = e.message || '未知错误'
     
     // 优化错误提示
-    if (errorMsg.includes('not a valid URL') || errorMsg.includes('Unsupported URL') || errorMsg.includes('url')) {
+    if (errorMsg.includes('未获取到作品列表') || errorMsg.includes('未枚举到视频')) {
+      // 主页枚举失败：原样展示主进程给出的诊断（cookie 条数 / 是否含 sessionid / 风控提示）
+      // 不能再被下面的 "登录" 规则改写成"该视频需要登录才能访问"
+    } else if (errorMsg.includes('not a valid URL') || errorMsg.includes('Unsupported URL') || errorMsg.includes('url')) {
       errorMsg = '请输入有效的链接'
     } else if (errorMsg.includes('not found') || errorMsg.includes('404')) {
       errorMsg = '视频不存在或已被删除'
@@ -1528,8 +1568,18 @@ async function startBatchDownload() {
   }
 }
 
-// 存储每个任务的进度监听器清理函数
-const taskProgressCleanups = new Map<string, () => void>()
+// 每个任务的进度处理函数（走全局单监听分发，不再给每个任务注册 IPC 监听）
+const taskProgressHandlers = new Map<string, (data: any) => void>()
+// 全局进度监听只注册一次：批量下载几十上百个任务时，
+// 旧实现每任务一个 ipcRenderer.on，监听器线性累积且每个事件被投递 N 次，
+// 渲染进程很快被拖到卡死/崩溃（这是上次"下到一半自己退出"的直接诱因）
+let stopProgressListener: (() => void) | null = null
+
+function dispatchDownloadProgress(data: any) {
+  if (!data?.taskId) return
+  const handler = taskProgressHandlers.get(data.taskId)
+  if (handler) handler(data)
+}
 
 async function processDownload(task: DownloadTask) {
   // 找到任务在数组中的索引，确保响应式更新
@@ -1543,45 +1593,36 @@ async function processDownload(task: DownloadTask) {
   
   // 更新状态为下载中
   downloadTasks.value[taskIndex].status = 'downloading'
-  
-  // 如果已经有监听器，先清理
-  if (taskProgressCleanups.has(task.id)) {
-    taskProgressCleanups.get(task.id)!()
-    taskProgressCleanups.delete(task.id)
-  }
-  
-  // 每个任务有自己的进度监听器
-  const cleanup = window.electronAPI.onDownloadProgress((data: any) => {
-    if (data.taskId === task.id) {
-      // 如果任务已暂停，忽略进度更新（除了完成状态）
-      if (pausedTasks.has(task.id) && data.status !== 'completed') {
-        return
-      }
-      
-      // 通过索引更新，确保响应式
-      const idx = downloadTasks.value.findIndex(t => t.id === task.id)
-      if (idx !== -1) {
-        if (data.status === 'merging') {
-          downloadTasks.value[idx].status = 'merging'
-          downloadTasks.value[idx].statusMessage = data.message || '正在合并音视频...'
-          downloadTasks.value[idx].progress = 99
-        } else if (data.status === 'completed') {
-          downloadTasks.value[idx].status = 'completed'
-          downloadTasks.value[idx].progress = 100
-          pausedTasks.delete(task.id)
-        } else {
-          downloadTasks.value[idx].progress = data.percent || 0
-          downloadTasks.value[idx].totalSize = data.totalSize
-          downloadTasks.value[idx].speed = data.speed
-          downloadTasks.value[idx].eta = data.eta
-        }
+
+  // 注册本任务的进度处理函数（由全局单监听分发，避免 IPC 监听器累积）
+  taskProgressHandlers.set(task.id, (data: any) => {
+    // 如果任务已暂停，忽略进度更新（除了完成状态）
+    if (pausedTasks.has(task.id) && data.status !== 'completed') {
+      return
+    }
+
+    // 通过索引更新，确保响应式
+    const idx = downloadTasks.value.findIndex(t => t.id === task.id)
+    if (idx !== -1) {
+      if (data.status === 'merging') {
+        downloadTasks.value[idx].status = 'merging'
+        downloadTasks.value[idx].statusMessage = data.message || '正在合并音视频...'
+        downloadTasks.value[idx].progress = 99
+      } else if (data.status === 'completed') {
+        downloadTasks.value[idx].status = 'completed'
+        downloadTasks.value[idx].progress = 100
+        pausedTasks.delete(task.id)
+        // 完成即裁剪，避免已完成记录无限堆积
+        pruneCompletedTasks()
+      } else {
+        downloadTasks.value[idx].progress = data.percent || 0
+        downloadTasks.value[idx].totalSize = data.totalSize
+        downloadTasks.value[idx].speed = data.speed
+        downloadTasks.value[idx].eta = data.eta
       }
     }
   })
-  
-  // 存储清理函数
-  taskProgressCleanups.set(task.id, cleanup)
-  
+
   try {
     // 检查是否有直接下载链接（抖音/快手等通过 Puppeteer 解析的平台）
     const directUrl = task.selectedFormat.url
@@ -1629,6 +1670,8 @@ async function processDownload(task: DownloadTask) {
       downloadTasks.value[finalIdx].filePath = (result as any).filePath
       downloadTasks.value[finalIdx].progress = 100
     }
+    // 完成后立即裁剪，已完成记录只保留最近 20 条
+    pruneCompletedTasks()
 
     // Add to history
     await window.electronAPI.history.add({
@@ -1664,11 +1707,8 @@ async function processDownload(task: DownloadTask) {
       downloadTasks.value[errorIdx].error = errorMsg
     }
   } finally {
-    // 清理监听器
-    if (taskProgressCleanups.has(task.id)) {
-      taskProgressCleanups.get(task.id)!()
-      taskProgressCleanups.delete(task.id)
-    }
+    // 任务结束，注销处理函数（不再需要 IPC 侧清理）
+    taskProgressHandlers.delete(task.id)
   }
 }
 
