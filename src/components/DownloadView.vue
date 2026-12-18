@@ -702,6 +702,73 @@
         </div>
       </div>
     </section>
+
+    <!-- 多链接解析失败弹窗：展示全部失败链接，支持单条/全部复制 -->
+    <Teleport to="body">
+      <div
+        v-if="failedLinksVisible"
+        class="fixed inset-0 z-[100] flex items-center justify-center bg-black/50 p-4"
+        @click.self="closeFailedLinks"
+      >
+        <div class="w-full max-w-lg max-h-[80vh] flex flex-col bg-surface-container-high rounded-xl shadow-2xl border border-outline-variant/30">
+          <!-- 头部 -->
+          <div class="flex items-start gap-2 px-4 py-3 border-b border-outline-variant/20">
+            <MaterialIcon name="error_outline" :size="18" class="text-error flex-shrink-0 mt-0.5" />
+            <div class="flex-1 min-w-0">
+              <h3 class="text-sm font-semibold text-on-surface">解析失败的链接（{{ failedLinks.length }} 条）</h3>
+              <p class="text-[11px] text-on-surface-variant mt-0.5 leading-relaxed">{{ failedLinksNote }}</p>
+            </div>
+            <button
+              class="p-1 rounded hover:bg-surface-container-highest text-on-surface-variant transition-colors"
+              title="关闭"
+              @click="closeFailedLinks"
+            >
+              <MaterialIcon name="close" :size="16" />
+            </button>
+          </div>
+
+          <!-- 失败链接列表（全部展示） -->
+          <div class="flex-1 overflow-y-auto px-2 py-2">
+            <div
+              v-for="(item, idx) in failedLinks"
+              :key="item.link + '-' + idx"
+              class="flex items-start gap-2 px-2 py-1.5 rounded-md hover:bg-surface-container-highest/60"
+            >
+              <span class="w-6 flex-shrink-0 text-right text-[11px] font-mono text-on-surface-variant mt-0.5">{{ idx + 1 }}</span>
+              <div class="flex-1 min-w-0">
+                <p class="text-xs text-on-surface break-all select-text leading-relaxed">{{ item.link }}</p>
+                <p v-if="item.reason" class="text-[10px] text-error/80 mt-0.5 break-all leading-relaxed">{{ item.reason }}</p>
+              </div>
+              <button
+                class="flex-shrink-0 p-1 rounded hover:bg-surface-container-highest transition-colors"
+                :class="copiedFailedLink === item.link ? 'text-primary' : 'text-on-surface-variant hover:text-primary'"
+                :title="copiedFailedLink === item.link ? '已复制' : '复制此链接'"
+                @click="copyOneFailedLink(item.link)"
+              >
+                <MaterialIcon :name="copiedFailedLink === item.link ? 'check' : 'content_copy'" :size="14" />
+              </button>
+            </div>
+          </div>
+
+          <!-- 底部操作 -->
+          <div class="flex items-center justify-end gap-2 px-4 py-3 border-t border-outline-variant/20">
+            <button
+              class="px-3 py-1.5 text-xs rounded-md border border-outline-variant/30 text-on-surface-variant hover:bg-surface-container-highest transition-colors"
+              @click="closeFailedLinks"
+            >
+              关闭
+            </button>
+            <button
+              class="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md bg-primary text-on-primary hover:bg-primary/90 transition-colors"
+              @click="copyAllFailedLinks"
+            >
+              <MaterialIcon :name="failedLinksCopied ? 'check' : 'content_copy'" :size="14" />
+              <span>{{ failedLinksCopied ? '已复制' : `复制全部（${failedLinks.length} 条）` }}</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    </Teleport>
   </div>
 </template>
 
@@ -775,6 +842,59 @@ function cancelMultiParse() {
   if (!multiParsing.value) return
   multiCancelRequested.value = true
   parseProgressText.value = '正在停止...'
+}
+
+// ---------- 多链接解析失败弹窗 ----------
+const failedLinksVisible = ref(false)
+const failedLinksNote = ref('')
+const failedLinks = ref<Array<{ link: string; reason: string }>>([])
+const failedLinksCopied = ref(false)
+const copiedFailedLink = ref('')
+let failedLinksCopiedTimer: ReturnType<typeof setTimeout> | null = null
+
+function openFailedLinks(note: string, failures: Array<{ link: string; reason: string }>) {
+  failedLinksNote.value = note
+  failedLinks.value = [...failures]
+  failedLinksCopied.value = false
+  copiedFailedLink.value = ''
+  failedLinksVisible.value = true
+}
+
+function closeFailedLinks() {
+  failedLinksVisible.value = false
+}
+
+async function writeClipboard(text: string): Promise<boolean> {
+  try {
+    if (window.electronAPI?.clipboard?.writeText) {
+      await window.electronAPI.clipboard.writeText(text)
+    } else {
+      await navigator.clipboard.writeText(text)
+    }
+    return true
+  } catch (e: any) {
+    console.log('[multi] 复制失败:', e?.message || e)
+    return false
+  }
+}
+
+// 复制全部失败链接（每行一条）
+async function copyAllFailedLinks() {
+  if (failedLinks.value.length === 0) return
+  const ok = await writeClipboard(failedLinks.value.map(f => f.link).join('\n'))
+  if (!ok) return
+  failedLinksCopied.value = true
+  if (failedLinksCopiedTimer) clearTimeout(failedLinksCopiedTimer)
+  failedLinksCopiedTimer = setTimeout(() => { failedLinksCopied.value = false }, 1800)
+}
+
+// 复制单条失败链接
+async function copyOneFailedLink(link: string) {
+  const ok = await writeClipboard(link)
+  if (!ok) return
+  copiedFailedLink.value = link
+  if (failedLinksCopiedTimer) clearTimeout(failedLinksCopiedTimer)
+  failedLinksCopiedTimer = setTimeout(() => { copiedFailedLink.value = '' }, 1800)
 }
 const videoInfo = ref<VideoInfo | null>(null)
 // 批量下载状态（抖音主页枚举）
@@ -1013,6 +1133,10 @@ onUnmounted(() => {
   document.removeEventListener('click', hideContextMenu)
   stopProgressListener?.()
   stopProgressListener = null
+  if (failedLinksCopiedTimer) {
+    clearTimeout(failedLinksCopiedTimer)
+    failedLinksCopiedTimer = null
+  }
 })
 
 // Download Tasks
@@ -1187,7 +1311,8 @@ async function parseMultiVideos(links: string[]) {
   const cookiesFile = settings.cookiesFile || ''
 
   const seenIds = new Set<string>()
-  const failures: string[] = []
+  // 失败记录：保留链接 + 原因，最后统一在弹窗里全部展示并支持复制
+  const failures: Array<{ link: string; reason: string }> = []
 
   // 先把面板立起来（空列表），每解析成功一条就追加，避免长时间白屏以为卡死
   batchResult.value = {
@@ -1220,7 +1345,7 @@ async function parseMultiVideos(links: string[]) {
         )
         const id = info?.id ? String(info.id) : ''
         if (!id) {
-          failures.push(limited[i])
+          failures.push({ link: limited[i], reason: '未解析到视频信息' })
         } else if (seenIds.has(id)) {
           // 同一视频的不同短链去重
         } else {
@@ -1241,7 +1366,11 @@ async function parseMultiVideos(links: string[]) {
         }
       } catch (e: any) {
         console.log('[multi] 解析失败:', limited[i], e?.message || e)
-        failures.push(limited[i])
+        const raw = String(e?.message || e || '解析失败')
+        failures.push({
+          link: limited[i],
+          reason: raw.length > 80 ? raw.slice(0, 80) + '…' : raw,
+        })
       }
 
       // 成功条数进度 + 少量间隔，避免短时间内高频打接口
@@ -1253,7 +1382,11 @@ async function parseMultiVideos(links: string[]) {
 
     if (parsedCount === 0) {
       batchResult.value = null
-      alert('解析失败：未能从这些链接中解析出视频' + (failures.length ? `（${failures.length} 条失败）` : ''))
+      if (failures.length > 0) {
+        openFailedLinks('未能从这些链接中解析出视频，失败链接如下', failures)
+      } else {
+        alert('解析失败：未能从这些链接中解析出视频')
+      }
       return
     }
 
@@ -1262,8 +1395,8 @@ async function parseMultiVideos(links: string[]) {
     parseProgress.value = 100
 
     if (failures.length > 0) {
-      const head = failures.slice(0, 5).map(l => l.slice(0, 60)).join('\n')
-      alert(`已解析 ${parsedCount} 个视频，${failures.length} 条链接解析失败：\n${head}${failures.length > 5 ? '\n...' : ''}`)
+      // 全部失败链接展示在弹窗里，支持一键复制
+      openFailedLinks(`已成功解析 ${parsedCount} 个视频，以下 ${failures.length} 条链接解析失败`, failures)
     }
   } finally {
     isParsing.value = false
