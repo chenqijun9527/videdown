@@ -818,7 +818,9 @@ const parseProgressText = ref('正在提取视频元数据...')
 // 多链接一次最多解析条数（链接再多也只取前 100 条）
 const MULTI_LINK_LIMIT = 100
 // 单条链接解析超时（毫秒）：超时即跳过，避免个别链接把整批卡死
-const MULTI_ITEM_TIMEOUT = 25000
+// 单条超时需大于主进程最坏耗时（分享页探测 <=8s + CDP 预算 42s + 启动开销），
+// 否则会出现"前端已判失败、主进程还在跑"的孤儿解析，下一批又叠一层浏览器导致风控加剧
+const MULTI_ITEM_TIMEOUT = 60000
 // 逐条解析之间的间隔（毫秒）：放慢节奏，减少被限流的概率
 const MULTI_ITEM_GAP = 200
 // 多链接解析进行中标记（用于显示"停止"按钮）
@@ -1366,7 +1368,10 @@ async function parseMultiVideos(links: string[]) {
         }
       } catch (e: any) {
         console.log('[multi] 解析失败:', limited[i], e?.message || e)
+        // 去掉 IPC 外层包装（Error invoking remote method 'ytdlp:parse': Error: ...），只留真实原因
         const raw = String(e?.message || e || '解析失败')
+          .replace(/^Error invoking remote method '[^']+':\s*(Error:\s*)?/, '')
+          .trim()
         failures.push({
           link: limited[i],
           reason: raw.length > 80 ? raw.slice(0, 80) + '…' : raw,

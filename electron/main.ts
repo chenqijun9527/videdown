@@ -673,66 +673,69 @@ ipcMain.handle('shell:openExternal', async (_, url: string) => {
   await shell.openExternal(url)
 })
 
-// 使用直接 API 调用快速解析抖音视频
-async function parseDouyinWithAPI(url: string): Promise<any> {
-  // 从 URL 中提取视频 ID
-  let videoId: string | null = null
-  
-  // 尝试多种 URL 格式
-  // 1. https://www.douyin.com/video/7082345237837899051
-  const videoMatch = url.match(/\/video\/(\d+)/)
-  if (videoMatch) {
-    videoId = videoMatch[1]
+const MOBILE_UA = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1'
+const DESKTOP_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
+
+// 带超时的 fetch：Node 内置 fetch 无默认超时，避免个别请求把解析卡死
+async function fetchWithTimeout(url: string, options: any, timeoutMs: number): Promise<Response> {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  try {
+    return await fetch(url, { ...options, signal: controller.signal })
+  } finally {
+    clearTimeout(timer)
   }
-  
-  // 2. 短链接格式 https://v.douyin.com/xxxxx
-  if (!videoId) {
-    try {
-      const response = await fetch(url, {
-        redirect: 'follow',
-        method: 'GET',
-        headers: {
-          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
-        }
-      })
-      const redirectedUrl = response.url
-      const newVideoMatch = redirectedUrl.match(/\/video\/(\d+)/)
-      if (newVideoMatch) {
-        videoId = newVideoMatch[1]
-      }
-    } catch (e) {
-    }
-  }
-  
-  if (!videoId) {
-    throw new Error('无法从 URL 提取视频 ID')
-  }
-  
-  // 调用抖音 API - 增加更多参数提高成功率
-  const apiUrl = `https://www.douyin.com/aweme/v1/web/aweme/detail/?aweme_id=${videoId}&aid=6383&channel=channel_pc_web&detail_list=1`
-  
-  const response = await fetch(apiUrl, {
-    headers: {
-      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-      'Referer': 'https://www.douyin.com/',
-      'Accept': 'application/json',
-      'Accept-Language': 'zh-CN,zh;q=0.9',
-      'Accept-Encoding': 'gzip, deflate, br',
-      'Connection': 'keep-alive',
-    }
-  })
-  
-  const data = await response.json()
-  
-  if (!data.aweme_detail) {
-    throw new Error('API 解析失败')
-  }
-  
-  const detail = data.aweme_detail
-  return buildDouyinFormats(detail, url)
 }
 
-// 从抖音 API 详情数据构建解析结果（parseDouyinWithAPI 与 parseDouyinWithCDP 复用）
+// ===== 抖音作品状态快速探测（分享页 SSR，约 0.4s）=====
+// 已删除 / 仅自己可见 / 仅好友可见 / 审核中的作品会出现在 filter_list，
+// 正常作品的完整数据在 item_list。提前探测可以：
+//   1. 不可见作品 0.5 秒内返回明确原因，不用让 CDP 白等几十秒
+//   2. 避免最终落到 yt-dlp 的 "Fresh cookies are needed" 误导性报错
+//   3. 识别图文作品（有 item 但没有 video），提示暂不支持
+type DouyinShareProbe = { available: boolean; reason?: string; item?: any }
+
+async function probeDouyinShare(videoId: string): Promise<DouyinShareProbe | null> {
+  try {
+    const resp = await fetchWithTimeout(`https://www.iesdouyin.com/share/video/${videoId}/`, {
+      redirect: 'follow',
+      method: 'GET',
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1',
+      },
+    }, 8000)
+    const html = await resp.text()
+    const m = html.match(/window\._ROUTER_DATA\s*=\s*(\{[\s\S]*?\});?\s*<\/script>/)
+    if (!m) return null
+    const data = JSON.parse(m[1].replace(/\bundefined\b/g, 'null'))
+    const loader = data?.loaderData || {}
+    // 页面 key 随链接形态变化（video_(id)/page 等），按内容找带 videoInfoRes 的那一项
+    const pageKey = Object.keys(loader).find(k => loader[k]?.videoInfoRes)
+    const res = pageKey ? loader[pageKey].videoInfoRes : null
+    if (!res) return null
+    const item = res.item_list?.[0]
+    if (item) return { available: true, item }
+    const f = res.filter_list?.[0]
+    if (f) {
+      const reasonMap: Record<string, string> = {
+        status_self_see: '作品仅作者自己可见（或已设为私密）',
+        status_friend_see: '作品仅作者好友可见',
+        status_deleted: '作品已被删除',
+        status_review: '作品正在审核中',
+      }
+      return {
+        available: false,
+        reason: reasonMap[f.filter_reason] || f.detail_msg || f.notice || '作品不可见',
+      }
+    }
+    return null
+  } catch (e: any) {
+    console.log('[douyin:probe] 分享页探测失败（不影响后续解析）:', e?.message || e)
+    return null
+  }
+}
+
+// 从抖音 API 详情数据构建解析结果（parseDouyinWithCDP 复用）
 function buildDouyinFormats(detail: any, url: string): any {
   const video = detail.video
 
@@ -886,334 +889,21 @@ function getAvailableBrowser(): string {
   return ''
 }
 
-// 使用无头浏览器解析抖音视频
-async function parseDouyinWithPuppeteer(url: string): Promise<any> {
-  const chromePath = getChromiumPath()
-
-  if (!chromePath) {
-    await promptChromeDownload()
-    throw new Error('未检测到 Chrome 浏览器')
-  }
-
-  const launchOptions: any = {
-    headless: true,
-    executablePath: chromePath,
-    args: [
-      '--no-sandbox',
-      '--disable-setuid-sandbox',
-      '--disable-dev-shm-usage',
-      '--disable-accelerated-2d-canvas',
-      '--disable-gpu',
-      '--window-size=1920,1080'
-    ]
-  }
-
-  const browser = await puppeteer.launch(launchOptions)
-
-  try {
-    const page = await browser.newPage()
-
-    // 设置 User-Agent
-    await page.setUserAgent('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36')
-
-    // 设置视口
-    await page.setViewport({ width: 1920, height: 1080 })
-
-    // 存储拦截到的视频信息
-    let videoInfo: any = null
-    let videoData: any = null
-    let renderData: any = null
-
-    // 拦截网络请求
-    await page.setRequestInterception(true)
-    page.on('request', (request) => {
-      request.continue()
-    })
-
-    // 目标视频 ID（用于过滤相关推荐视频的详情响应）
-    const targetVideoId = extractDouyinVideoId(url)
-
-    page.on('response', async (response) => {
-      const resUrl = response.url()
-
-      // 拦截抖音视频详情 API
-      if (resUrl.includes('/aweme/v1/web/aweme/detail/') ||
-          resUrl.includes('/aweme/v1/aweme/detail/') ||
-          resUrl.includes('/aweme/v1/multi/aweme/detail/')) {
-        try {
-          const data = await response.json()
-          // 只接受目标视频的详情（页面可能加载相关推荐视频的详情接口，
-          // 未过滤时会把别的视频信息当成目标返回）
-          if (data?.aweme_detail && targetVideoId && String(data.aweme_detail.aweme_id) !== targetVideoId) {
-            return
-          }
-          videoData = data
-        } catch (e) {
-          // 忽略非 JSON 响应
-        }
-      }
-    })
-
-    // 访问页面（短链接会重定向）
-    await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 })
-
-    // 等待页面加载
-    await new Promise(resolve => setTimeout(resolve, 3000))
-
-    // 滚动页面触发视频加载
-    await page.evaluate(async () => {
-      const videoContainer = document.querySelector('.video-container') ||
-                             document.querySelector('[data-e2e="video-container"]') ||
-                             document.querySelector('.short-video') ||
-                             document.body
-      if (videoContainer) {
-        videoContainer.scrollIntoView({ behavior: 'instant', block: 'center' })
-      }
-      await new Promise(r => setTimeout(r, 2000))
-      
-      const playBtn = document.querySelector('.play-button') ||
-                      document.querySelector('[data-e2e="play-button"]') ||
-                      document.querySelector('.video-play') ||
-                      document.querySelector('.player-play')
-      if (playBtn) {
-        ;(playBtn as HTMLElement).click()
-        await new Promise(r => setTimeout(r, 1000))
-      }
-    })
-
-    // 尝试从页面 SSR 数据中提取
-    renderData = await page.evaluate(() => {
-      // 尝试从 window._SSR_HYDRATED_DATA 获取
-      const ssrData = (window as any)._SSR_HYDRATED_DATA
-      if (ssrData) {
-        return { source: '_SSR_HYDRATED_DATA', data: ssrData }
-      }
-
-      // 尝试从 window.__INITIAL_STATE__ 获取
-      const initialState = (window as any).__INITIAL_STATE__
-      if (initialState) {
-        return { source: '__INITIAL_STATE__', data: initialState }
-      }
-
-      // 尝试从 script 标签获取
-      const scripts = document.querySelectorAll('script')
-      for (const script of scripts) {
-        const text = script.textContent || ''
-        // 匹配 SSR_HYDRATED_DATA
-        let match = text.match(/window\._SSR_HYDRATED_DATA\s*=\s*({[\s\S]+?});?\s*$/m)
-        if (match) {
-          try {
-            return { source: 'script_SSR', data: JSON.parse(match[1]) }
-          } catch (e) {
-            // ignore
-          }
-        }
-        // 匹配 __INITIAL_STATE__
-        match = text.match(/window\.__INITIAL_STATE__\s*=\s*({[\s\S]+?});?\s*$/m)
-        if (match) {
-          try {
-            return { source: 'script_INITIAL', data: JSON.parse(match[1]) }
-          } catch (e) {
-            // ignore
-          }
-        }
-      }
-      return null
-    })
-
-    // 优先使用 API 数据，其次是 SSR 数据
-    const detailData = videoData?.aweme_detail ||
-                       renderData?.data?.aweme?.aweme_detail ||
-                       renderData?.data?.app?.aweme_detail ||
-                       renderData?.data?.aweme_detail
-
-    if (detailData) {
-      const detail = detailData
-      const video = detail.video
-
-      // 用于去重，只保留每个清晰度的最佳版本
-      const qualityMap = new Map<string, any>()
-
-      // 处理 bit_rate 中的各种清晰度
-      if (video.bit_rate && video.bit_rate.length > 0) {
-        video.bit_rate.forEach((br: any, index: number) => {
-          if (br.play_addr?.url_list[0]) {
-            // 从 gear_name 或 height 获取清晰度
-            let quality = '默认'
-            let qualityKey = 'default'
-            let height = br.height || 0
-
-            if (br.gear_name) {
-              // 提取 gear_name 中的清晰度，如 "normal_720_0" -> "720p"
-              const match = br.gear_name.match(/(\d+)/)
-              if (match) {
-                quality = `${match[1]}p`
-                qualityKey = match[1]
-                height = parseInt(match[1])
-              } else {
-                quality = br.gear_name
-                qualityKey = br.gear_name
-              }
-            } else if (br.height) {
-              quality = `${br.height}p`
-              qualityKey = String(br.height)
-            }
-
-            // 只保留该清晰度下文件大小最大的
-            let filesize = br.data_size || 0
-            
-            // 如果没有文件大小，使用码率和时长估算
-            if (!filesize && video.duration) {
-              // 抖音 duration 是毫秒，需要转换为秒
-              const durationSec = video.duration / 1000
-              // 估算码率：根据清晰度估算 (bps)
-              let estimatedBitrate = 2000000 // 默认 2Mbps
-              if (height >= 1080) estimatedBitrate = 5000000 // 1080p: 5Mbps
-              else if (height >= 720) estimatedBitrate = 2500000 // 720p: 2.5Mbps
-              else if (height >= 480) estimatedBitrate = 1500000 // 480p: 1.5Mbps
-              else if (height >= 360) estimatedBitrate = 800000 // 360p: 0.8Mbps
-              
-              // 文件大小 = 码率 * 时长 / 8 (转换为字节)
-              filesize = Math.floor((estimatedBitrate * durationSec) / 8)
-            }
-            
-            const existing = qualityMap.get(qualityKey)
-
-            if (!existing || filesize > existing.filesize) {
-              qualityMap.set(qualityKey, {
-                formatId: `hd_${index}`,
-                quality: quality,
-                ext: 'mp4',
-                filesize: filesize,
-                width: br.width || 0,
-                height: height,
-                fps: br.fps || 30,
-                hasAudio: true,
-                url: br.play_addr.url_list[0]
-              })
-            }
-          }
-        })
-      }
-
-      // 如果没有从 bit_rate 获取到格式，尝试使用 play_addr
-      if (qualityMap.size === 0 && video.play_addr) {
-        const playAddr = video.play_addr
-        let filesize = playAddr.data_size || 0
-        
-        // 如果没有文件大小，使用码率和时长估算
-        if (!filesize && video.duration) {
-          const durationSec = video.duration / 1000
-          const height = playAddr.height || 720
-          let estimatedBitrate = 2000000
-          if (height >= 1080) estimatedBitrate = 5000000
-          else if (height >= 720) estimatedBitrate = 2500000
-          else if (height >= 480) estimatedBitrate = 1500000
-          else if (height >= 360) estimatedBitrate = 800000
-          filesize = Math.floor((estimatedBitrate * durationSec) / 8)
-        }
-        
-        qualityMap.set('default', {
-          formatId: 'normal',
-          quality: '默认',
-          ext: 'mp4',
-          filesize: filesize,
-          width: playAddr.width || 0,
-          height: playAddr.height || 0,
-          fps: 30,
-          hasAudio: true,
-          url: playAddr.url_list[0]
-        })
-      }
-
-      // 转换为数组并按高度降序排序（从高到低）
-      const formats = Array.from(qualityMap.values())
-        .filter(f => f.url)
-        .sort((a, b) => (b.height || 0) - (a.height || 0))
-
-      videoInfo = {
-        id: detail.aweme_id,
-        title: detail.desc || '抖音视频',
-        description: detail.desc,
-        thumbnail: detail.video?.cover?.url_list[0] || detail.video?.dynamic_cover?.url_list[0] || '',
-        duration: detail.video?.duration ? Math.floor(detail.video.duration / 1000) : 0,
-        uploader: detail.author?.nickname || '',
-        webpageUrl: url,
-        formats: formats
-      }
-    } else {
-      // 如果 API 和 SSR 都失败，尝试从页面 DOM 提取
-      videoInfo = await page.evaluate(() => {
-        const videoEl = document.querySelector('video') as HTMLVideoElement
-        const titleEl = document.querySelector('[data-e2e="video-desc"]') ||
-                        document.querySelector('.title') ||
-                        document.querySelector('h1')
-        const authorEl = document.querySelector('[data-e2e="video-author"]') ||
-                         document.querySelector('.author') ||
-                         document.querySelector('[data-e2e="user-name"]')
-
-        // 尝试获取视频 src（只接受 http(s) 直链；
-        // MSE 播放器的 src 是 blob: 地址，主进程无法下载，直接放弃）
-        let videoSrc: string | undefined = videoEl?.src
-        if (!videoSrc) {
-          const sourceEl = videoEl?.querySelector('source')
-          videoSrc = sourceEl?.src
-        }
-        if (videoSrc && !/^https?:\/\//.test(videoSrc)) {
-          videoSrc = undefined
-        }
-
-        return {
-          id: Date.now().toString(),
-          title: titleEl?.textContent?.trim() || '抖音视频',
-          description: titleEl?.textContent?.trim() || '',
-          thumbnail: '',
-          duration: videoEl?.duration || 0,
-          uploader: authorEl?.textContent?.trim() || '',
-          webpageUrl: window.location.href,
-          formats: videoSrc ? [{
-            formatId: 'default',
-            quality: '默认',
-            ext: 'mp4',
-            filesize: 0,
-            width: 0,
-            height: 0,
-            fps: 30,
-            hasAudio: true,
-            url: videoSrc
-          }] : []
-        }
-      })
-    }
-
-    if (!videoInfo || videoInfo.formats.length === 0) {
-      throw new Error('无法获取视频信息，请检查链接是否有效')
-    }
-
-    return videoInfo
-  } finally {
-    await browser.close()
-  }
-}
-
-// 使用 CDP 拦截媒体流解析抖音视频（借鉴 situxirui/douyin-video-downloader 的思路）
-// 不依赖签名接口：由真实浏览器完成页面加载和鉴权，直接截获 CDN 音视频流地址。
-// 关键技巧：
-//   1. 免登录入口 https://www.douyin.com/jingxuan?modal_id=<视频ID>
-//   2. Network.requestWillBeSent 拦截 douyinvod.com/zjcdn.com/bytecdn 等媒体流
-//   3. 从正在播放的 <video> 元素读取目标时长，用于排除自动插播的广告
-async function parseDouyinWithCDP(url: string): Promise<any> {
+// 用 CDP（真实浏览器）拦截抖音详情接口解析单视频
+// - 注入设置里的 cookies（与主页批量一致），减少未登录态触发的风控/验证码
+// - 只拦截详情接口，不对所有 *aweme* 请求读响应体（避免把视频流也读进内存）
+// - 整条解析限时 42 秒；页面加载超时不直接判死，继续等详情接口
+// - 详情接口偶发不触发时重新加载一次页面再等
+async function parseDouyinWithCDP(url: string, cookiesFile?: string): Promise<any> {
   let videoId = extractDouyinVideoId(url)
   if (!videoId) {
     // 短链接：跟随重定向解析出视频 ID（移动端 UA 更易拿到 /video/<id> 形态）
     try {
-      const resp = await fetch(url, {
+      const resp = await fetchWithTimeout(url, {
         redirect: 'follow',
         method: 'GET',
-        headers: {
-          'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1',
-        },
-      })
+        headers: { 'User-Agent': MOBILE_UA },
+      }, 10000)
       videoId = extractDouyinVideoId(resp.url)
     } catch (e) {
       console.log('[douyin:cdp] 短链接重定向解析失败:', e)
@@ -1245,8 +935,15 @@ async function parseDouyinWithCDP(url: string): Promise<any> {
 
   try {
     const page = await browser.newPage()
-    await page.setUserAgent('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36')
+    await page.setUserAgent(DESKTOP_UA)
     await page.setViewport({ width: 1280, height: 720 })
+
+    // 与主页批量一致：注入设置里的抖音 cookie（带登录态时更不易被风控拦详情接口）
+    const cookieInfo = await importDouyinCookies(page, cookiesFile)
+    console.log(
+      '[douyin:cdp] 登录态:',
+      cookieInfo.error ? `cookie 不可用（${cookieInfo.error}）` : `已写入 ${cookieInfo.applied} 条 cookie（含 sessionid）`,
+    )
 
     // 用 Fetch 域在页面消费响应体之前截获详情 API 数据
     // （Network 域经常因响应体已被页面消费而读取失败，导致解析失败率高）
@@ -1255,26 +952,23 @@ async function parseDouyinWithCDP(url: string): Promise<any> {
     await cdp.send('Page.enable')
 
     let apiDetail: any = null
-
-    // 浏览器在页面内发出的详情/feed API 带有效签名，从中可拿到全部清晰度地址
-    // 只接受目标视频的详情（按 aweme_id 过滤，排除相关推荐视频的数据）
+    // 只读详情接口的响应体；其他请求直接放行
+    const detailApiRe = /\/aweme\/v1\/web\/aweme\/(?:detail|multi\/aweme\/detail)\//
     await cdp.send('Fetch.enable', {
-      patterns: [{ urlPattern: '*aweme*', requestStage: 'Response' }],
+      patterns: [{ urlPattern: '*aweme/v1/web/aweme/*', requestStage: 'Response' }],
     })
     cdp.on('Fetch.requestPaused', async (params: any) => {
       const resUrl = params?.request?.url || ''
       try {
-        if (!resUrl.includes('/aweme/')) {
-          await cdp.send('Fetch.continueResponse', { requestId: params.requestId }).catch(() => {})
-          return
-        }
-        const body = await cdp.send('Fetch.getResponseBody', { requestId: params.requestId })
-        const txt = body?.base64Encoded ? Buffer.from(body.body, 'base64').toString('utf8') : (body?.body || '')
-        const data = JSON.parse(txt || 'null')
-        const detail = data?.aweme_detail || data?.aweme_list?.[0] || data?.data?.aweme_detail || null
-        if (detail && detail.video && String(detail.aweme_id) === videoId) {
-          apiDetail = detail
-          console.log('[douyin:cdp] 捕获目标视频 API 详情: aweme_id=' + detail.aweme_id)
+        if (detailApiRe.test(resUrl)) {
+          const body = await cdp.send('Fetch.getResponseBody', { requestId: params.requestId })
+          const txt = body?.base64Encoded ? Buffer.from(body.body, 'base64').toString('utf8') : (body?.body || '')
+          const data = JSON.parse(txt || 'null')
+          const detail = data?.aweme_detail || data?.aweme_list?.[0] || data?.data?.aweme_detail || null
+          if (detail && detail.video && String(detail.aweme_id) === videoId) {
+            apiDetail = detail
+            console.log('[douyin:cdp] 捕获目标视频 API 详情: aweme_id=' + detail.aweme_id)
+          }
         }
       } catch (e) {
         // 忽略解析失败
@@ -1286,38 +980,39 @@ async function parseDouyinWithCDP(url: string): Promise<any> {
     // 入口：/video/<id> 页面（只播放目标视频）
     const targetUrl = `https://www.douyin.com/video/${videoId}`
     console.log('[douyin:cdp] 打开页面:', targetUrl)
-    await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 30000 })
 
-    // 等待目标视频详情出现（最长 20 秒）
-    let startTime = Date.now()
-    while (Date.now() - startTime < 20000) {
-      if (apiDetail) break
-      await new Promise(r => setTimeout(r, 500))
-    }
-
-    // 未拿到数据：重新加载 /video/ 页面再等一次（详情接口偶发不触发）
-    if (!apiDetail) {
-      console.log('[douyin:cdp] 首次未捕获，重新加载 /video/ 页面重试')
-      await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 30000 })
-      startTime = Date.now()
-      while (Date.now() - startTime < 20000) {
-        if (apiDetail) break
-        await new Promise(r => setTimeout(r, 500))
+    // 整体时间预算：避免页面加载/风控导致单条解析无限拖长
+    const deadline = Date.now() + 42000
+    const waitForDetail = async (timeoutMs: number) => {
+      const until = Math.min(Date.now() + timeoutMs, deadline)
+      while (Date.now() < until) {
+        if (apiDetail) return
+        await new Promise(r => setTimeout(r, 300))
       }
     }
 
+    // 页面加载超时不直接判失败：详情接口常晚于 DOMContentLoaded 才发出
+    await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 15000 })
+      .catch((e: any) => console.log('[douyin:cdp] 页面加载超时/中断，继续等待详情接口:', e?.message || e))
+    await waitForDetail(15000)
+
+    // 未拿到数据：重新加载 /video/ 页面再等一次（详情接口偶发不触发）
+    if (!apiDetail && Date.now() < deadline - 4000) {
+      console.log('[douyin:cdp] 首次未捕获，重新加载 /video/ 页面重试')
+      await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: Math.max(3000, deadline - Date.now() - 2000) })
+        .catch(() => {})
+      await waitForDetail(deadline - Date.now())
+    }
+
     // 只使用详情接口数据（按 aweme_id 验证过是目标视频）。
-    // 媒体流拦截已移除：新版播放器使用 MSE 分片，截获的"媒体流"
-    // 是片段而非完整视频，下载合成后内容损坏或张冠李戴。
-    // 详情接口两次都拿不到就直接失败，让任务队列重试机制兜底。
     if (apiDetail) {
       console.log('[douyin:cdp] 使用 API 详情构建解析结果')
       return buildDouyinFormats(apiDetail, url)
     }
 
-    throw new Error('未捕获到目标视频的详情数据（详情接口被风控拦截，请稍后重试）')
+    throw new Error('详情接口被风控拦截（未返回目标视频数据），请稍后重试')
   } finally {
-    await browser.close()
+    await browser.close().catch(() => {})
   }
 }
 
@@ -2746,13 +2441,11 @@ ipcMain.handle('ytdlp:parse', async (_event, ...args) => {
   // 主页口令会跳到 iesdouyin.com/share/user/<uid>，必须先解析才能识别
   if (isDouyinUrl(url)) {
     try {
-      const resp = await fetch(url, {
+      const resp = await fetchWithTimeout(url, {
         redirect: 'follow',
         method: 'GET',
-        headers: {
-          'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1',
-        },
-      })
+        headers: { 'User-Agent': MOBILE_UA },
+      }, 10000)
       const finalUrl = resp.url || url
       if (finalUrl !== url && /douyin\.com\/(?:share\/)?(?:video|user|note|slides)\//.test(finalUrl)) {
         console.log('[ytdlp:parse] 分享短链接解析:', finalUrl.slice(0, 130))
@@ -2771,21 +2464,31 @@ ipcMain.handle('ytdlp:parse', async (_event, ...args) => {
   if (parseMode !== 'single' && isDouyinProfileUrl(url)) {
     return await parseDouyinProfile(url, cookiesFile)
   }
-  // 如果是抖音链接，优先使用 API 解析，失败依次回退 CDP 媒体流拦截、SSR 解析
+  // 抖音单视频：先做分享页状态快检（约 0.4 秒），把"作品已删除/仅自己可见/图文"这类
+  // 必然失败的情况直接给出明确原因；可见的作品再用真实浏览器 CDP 拦截详情接口解析。
+  // 说明：旧的直连 detail API 已被风控（403 ArgusSecurityPlugin）完全封死，
+  // yt-dlp 对抖音也固定 403（Fresh cookies needed），两者都已移除，避免白等和误导报错。
   if (isDouyinUrl(url)) {
-    try {
-      return await parseDouyinWithAPI(url)
-    } catch (e1: any) {
-      console.log('[ytdlp:parse] 抖音 API 解析失败，回退 CDP 拦截:', e1?.message || e1)
-      try {
-        return await parseDouyinWithCDP(url)
-      } catch (e2: any) {
-        console.log('[ytdlp:parse] 抖音 CDP 拦截失败，回退 Puppeteer SSR:', e2?.message || e2)
-        try {
-          return await parseDouyinWithPuppeteer(url)
-        } catch (e3: any) {
-        }
+    const videoId = extractDouyinVideoId(url)
+    if (videoId) {
+      const probe = await probeDouyinShare(videoId)
+      if (probe && probe.available === false) {
+        console.log('[ytdlp:parse] 作品不可见:', videoId, probe.reason)
+        throw new Error(`该作品无法访问：${probe.reason}`)
       }
+      if (probe?.item && !probe.item.video) {
+        console.log('[ytdlp:parse] 非视频作品（图文等），不支持解析:', videoId)
+        throw new Error('该链接是图文作品（非视频），暂不支持解析')
+      }
+      if (probe?.item) {
+        console.log('[ytdlp:parse] 作品可见:', videoId, '|', (probe.item.desc || '').slice(0, 30))
+      }
+    }
+    try {
+      return await parseDouyinWithCDP(url, cookiesFile)
+    } catch (e: any) {
+      console.log('[ytdlp:parse] 抖音 CDP 解析失败:', e?.message || e)
+      throw new Error(e?.message || '抖音视频解析失败')
     }
   }
   // 如果是快手链接，使用 Puppeteer 解析
